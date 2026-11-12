@@ -9,6 +9,7 @@ from proxy_server.routes.proxy_routes import proxy_bp
 from proxy_server.routes.admin import admin_bp
 from proxy_server.services.monitoring import MonitoringService
 from proxy_server.services.health import HealthService
+from proxy_server.services.request_log import request_log, match_route, redact_path, client_of
 from proxy_server.middleware.auth import api_key_manager
 from proxy_server.utils.logger import get_logger
 import atexit
@@ -75,8 +76,45 @@ def create_app(config_class=Config):
         logger.info(f'🔍 Duration: {duration:.3f}s')
         logger.info(f'🔍 Content-Type: {response.headers.get("Content-Type", "Unknown")}')
         logger.info('🔍' + '='*50)
-        
+
+        _record_call(response, duration)
         return response
+
+    def _record_call(response, duration):
+        """Add this request to its service's call history (admin UI).
+
+        Never raises: a bookkeeping failure must not turn a good response
+        into a 500.
+        """
+        try:
+            route = match_route(request.path, app.config.get('BACKEND_ROUTES', {}))
+            if not route:
+                return  # /admin, /health, unknown paths - not a service call
+
+            status = response.status_code
+            error = g.get('proxy_error')
+            # The proxy's own refusals (401, 404, 429, 502) say why in a small
+            # JSON body. Read it only when it is cheap and safe: never a
+            # streamed body, never anything large.
+            if (not error and status >= 400 and not response.is_streamed
+                    and response.is_json and (response.content_length or 0) < 4096):
+                body = response.get_json(silent=True)
+                if isinstance(body, dict):
+                    error = body.get('error') or body.get('message')
+
+            request_log.record(route, {
+                'at': round(time.time(), 3),
+                'method': request.method,
+                'path': redact_path(request.path, app.config.get('PUBLIC_ROUTES', ())),
+                'status': status,
+                'ms': int(duration * 1000),
+                'client': client_of(request),
+                'backend': g.get('proxy_backend'),
+                'error': str(error)[:300] if error else None,
+                'kind': 'ws' if request.headers.get('Upgrade', '').lower() == 'websocket' else 'http',
+            })
+        except Exception as e:  # pragma: no cover - defensive
+            logger.warning(f'call history: could not record request ({e})')
 
     # Initialize API key manager
     api_key_manager.initialize_with_app(app)

@@ -462,6 +462,50 @@ def tunnel_requests():
         return {'error': 'Failed to read tunnel activity', 'detail': str(e)}, 500
 
 
+@admin_bp.route('/services/requests', methods=['GET'])
+@admin_required
+def service_requests():
+    """Call history per service (/app1, /ollama, /crawler, ...).
+
+    Query params:
+      route   one service, e.g. /crawler. Omit for every service merged.
+      limit   newest N requests (default 100)
+      errors  1 = only failed calls (status >= 400 or a transport error)
+
+    Master key only: unlike the other reads this exposes caller IPs and
+    request paths. In memory, so it resets when the proxy restarts.
+    """
+    from proxy_server.services.request_log import request_log
+
+    try:
+        limit = int(request.args.get('limit', 100))
+    except ValueError:
+        return {'error': 'limit must be a number'}, 400
+
+    route = (request.args.get('route') or '').strip() or None
+    if route and not route.startswith('/'):
+        route = '/' + route
+    errors_only = request.args.get('errors', '').lower() in ('1', 'true', 'yes')
+
+    data = request_log.activity(route=route, limit=limit, errors_only=errors_only)
+    data['services'] = request_log.services(
+        list(current_app.config.get('BACKEND_ROUTES', {}).keys()),
+        current_app.config.get('BACKEND_ROUTE_NAMES', {}),
+    )
+    return jsonify({'status': 'success', 'data': data})
+
+
+@admin_bp.route('/services/requests/clear', methods=['POST'])
+@admin_required
+def clear_service_requests():
+    """Empty the call history, for one service (`route` in the body) or all."""
+    from proxy_server.services.request_log import request_log
+
+    route = ((request.get_json(silent=True) or {}).get('route') or '').strip() or None
+    request_log.clear(route)
+    return {'message': f"Cleared call history for {route or 'all services'}"}, 200
+
+
 @admin_bp.route('/tunnel/config', methods=['GET'])
 @admin_required
 def get_tunnel_config():

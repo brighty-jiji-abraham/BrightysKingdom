@@ -26,7 +26,8 @@ class Config:
         '/app1': 'Whatsapp ChatBot',
         '/app2': 'Disease Prediction',
         '/api': 'Proxy Router',
-        '/ollama': 'Ollama (local GPU)'
+        '/ollama': 'Ollama (local GPU)',
+        '/crawler': 'Web crawler webhook',
     }
 
     # Backend services with load balancing support
@@ -40,6 +41,12 @@ class Config:
         '/ollama': parse_urls(os.getenv('OLLAMA_URLS', 'http://127.0.0.1:11434')),
         # '/treasure-hunt': parse_urls('http://192.168.12.49:5050')
     }
+    # Web crawler (Mailercloud webhook receiver), on another machine. Only
+    # added when CRAWLER_URLS is set - it has no sensible localhost default.
+    # get_backend strips the /crawler prefix, so /crawler/mc/<token> ->
+    # http://<crawler>:8768/mc/<token>. Pair with PUBLIC_ROUTES=/crawler/mc.
+    if os.getenv('CRAWLER_URLS'):
+        BACKEND_ROUTES['/crawler'] = parse_urls(os.getenv('CRAWLER_URLS'))
 
     # Check Health Routes
     BACKEND_HEALTH_ROUTES = {
@@ -48,6 +55,7 @@ class Config:
         '/api': os.getenv('API_HEALTH_ROUTE', '/health'),
         # Ollama answers /api/tags as soon as the daemon is ready to serve.
         '/ollama': os.getenv('OLLAMA_HEALTH_ROUTE', '/api/tags'),
+        '/crawler': os.getenv('CRAWLER_HEALTH_ROUTE', '/health'),
         # '/treasure-hunt': '/api/health'
     }
 
@@ -101,6 +109,19 @@ class Config:
     # registered at all and admin writes are refused - see create_app,
     # which warns loudly when that happens.
     MASTER_API_KEY = os.getenv('MASTER_API_KEY', '')
+
+    # Route prefixes the catch-all proxy forwards WITHOUT an API key.
+    #
+    # For callers that cannot send one, typically third-party webhooks such as
+    # Mailercloud -> /crawler/mc. The backend behind the prefix must do its own
+    # check (e.g. a secret token in the path). Comma-separated, matched on a
+    # '/' boundary so '/crawler/mc' does not open '/crawler/mcx' or '/crawler'.
+    # Empty (the default) means every catch-all route needs a key.
+    # Read at startup: restart Kingdom after changing it.
+    PUBLIC_ROUTES = tuple(
+        '/' + r.strip().strip('/') for r in os.getenv('PUBLIC_ROUTES', '').split(',')
+        if r.strip().strip('/')
+    )
 
     # Security
     CORS_ORIGINS = os.getenv('CORS_ORIGINS', '*')

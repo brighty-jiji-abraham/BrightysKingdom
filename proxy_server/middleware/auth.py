@@ -159,6 +159,39 @@ def require_auth(f):
     
     return decorated_function
 
+def is_public_route(path):
+    """True if ``path`` sits under a PUBLIC_ROUTES prefix.
+
+    Matches on a '/' boundary, so '/crawler/mc' covers '/crawler/mc/<token>'
+    but not '/crawler/mcx' or '/crawler'. Paths with '.' or '..' segments are
+    never public: they could otherwise start under a public prefix and
+    resolve somewhere else once the backend URL is normalised.
+    """
+    if not path:
+        return False
+
+    normalised = path if path.startswith('/') else '/' + path
+    if any(seg in ('.', '..') for seg in normalised.split('/')):
+        return False
+
+    for prefix in current_app.config.get('PUBLIC_ROUTES', ()):
+        if normalised == prefix or normalised.startswith(prefix + '/'):
+            return True
+    return False
+
+def require_auth_unless_public(f):
+    """require_auth, except for paths listed in PUBLIC_ROUTES (.env)."""
+    protected = require_auth(f)
+
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if is_public_route(request.path):
+            logger.info(f"Public route, no API key required: {request.method} {request.path.split('/')[1]}/...")
+            return f(*args, **kwargs)
+        return protected(*args, **kwargs)
+
+    return decorated_function
+
 def optional_auth(f):
     """Decorator for optional API key authentication"""
     @wraps(f)

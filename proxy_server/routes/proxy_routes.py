@@ -8,7 +8,7 @@ Socket.IO proxy experience with comprehensive debugging and error handling.
 
 from flask import Blueprint, request, current_app, Response
 from proxy_server.middleware.security import security_headers
-from proxy_server.middleware.auth import optional_auth, require_auth
+from proxy_server.middleware.auth import optional_auth, require_auth_unless_public
 from proxy_server.utils.logger import get_logger
 from proxy_server.core.proxy import proxy_core
 import time
@@ -397,9 +397,14 @@ def proxy_ollama_request(path):
 
 
 @proxy_bp.route('/<path:path>', methods=['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS', 'HEAD'])
-@require_auth
+@require_auth_unless_public
 def proxy_request(path):
-    """Main proxy endpoint"""
+    """Main proxy endpoint.
+
+    Needs an API key, except under the prefixes in PUBLIC_ROUTES (.env) -
+    e.g. PUBLIC_ROUTES=/crawler/mc for Mailercloud webhooks, which cannot
+    send a key. Those backends must authenticate the request themselves.
+    """
     if path and not path.startswith('/'):
         path = '/' + path
     elif not path:

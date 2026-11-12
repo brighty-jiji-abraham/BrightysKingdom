@@ -4,7 +4,8 @@ Core proxy functionality for HTTP and WebSocket requests
 
 import time
 import requests
-from flask import Response, current_app, request
+from urllib.parse import urlsplit
+from flask import Response, current_app, g, request
 from geventwebsocket.exceptions import WebSocketError
 from proxy_server.middleware.rate_limit import check_rate_limit
 from proxy_server.middleware.security import validate_request
@@ -30,6 +31,12 @@ class ProxyCore:
         target = self.load_balancer.get_backend(path)
         if not target:
             return {"error": "Route not found", "path": path}, 404
+
+        # For the call history (services/request_log.py): which backend
+        # instance this went to. Scheme and host only - the path is already
+        # recorded, and the full target would carry the query string.
+        parts = urlsplit(target)
+        g.proxy_backend = f"{parts.scheme}://{parts.netloc}"
             
         # Check for WebSocket upgrade
         if (request.environ.get('HTTP_UPGRADE', '').lower() == 'websocket' and
@@ -76,6 +83,7 @@ class ProxyCore:
                 
         except Exception as e:
             logger.error(f"HTTP request failed: {e}")
+            g.proxy_error = str(e)
             self._record_metrics(path, 500, time.time() - start)
             return {"error": f"Backend request failed: {str(e)}"}, 502
 
@@ -143,6 +151,7 @@ class ProxyCore:
                 
         except Exception as e:
             logger.error(f"Multipart forwarding failed: {e}")
+            g.proxy_error = str(e)
             self._record_metrics(path, 500, time.time() - start)
             return {"error": f"Multipart forwarding failed: {str(e)}"}, 502
 
@@ -188,6 +197,7 @@ class ProxyCore:
 
         except Exception as e:
             logger.error(f"Standard request failed: {e}")
+            g.proxy_error = str(e)
             self._record_metrics(path, 500, time.time() - start)
             return {"error": f"Request failed: {str(e)}"}, 502
 
@@ -250,6 +260,7 @@ class ProxyCore:
             
         except Exception as e:
             logger.error(f"Response creation failed: {e}")
+            g.proxy_error = str(e)
             self._record_metrics(path, 500, time.time() - start)
             return {"error": f"Response creation failed: {str(e)}"}, 502
 
@@ -281,6 +292,7 @@ class ProxyCore:
             
         except Exception as e:
             logger.error(f"Streaming response creation failed: {e}")
+            g.proxy_error = str(e)
             self._record_metrics(path, 500, time.time() - start)
             return {"error": f"Streaming response failed: {str(e)}"}, 502
 
