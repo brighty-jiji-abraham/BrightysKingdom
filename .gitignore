@@ -14,6 +14,8 @@ tunnel_server/venv/
 # (it predates this file), so listing it here would not untrack it — see
 # `git rm --cached .env` if you want it out.
 tunnel_server/.env
+# Extra heads on the same server, one file each (ports + token).
+tunnel_server/heads/*.env
 
 # Timestamped .env backups taken before edits
 .env.backup-*

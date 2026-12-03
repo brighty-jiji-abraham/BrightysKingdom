@@ -532,9 +532,15 @@ def set_tunnel_config():
     """
     data = request.get_json() or {}
 
+    # Several servers may be listed, comma-separated: this machine then holds
+    # a tunnel to each. Every entry must be a WebSocket URL.
     url = data.get('server_url')
-    if url is not None and url.strip() and not url.strip().startswith(('ws://', 'wss://')):
-        return {'error': 'server_url must start with ws:// or wss://'}, 400
+    if url is not None:
+        bad = [u.strip() for u in url.split(',')
+               if u.strip() and not u.strip().startswith(('ws://', 'wss://'))]
+        if bad:
+            return {'error': 'server_url must start with ws:// or wss:// '
+                             f'(bad: {", ".join(bad)})'}, 400
 
     target = data.get('local_target')
     if target is not None and target.strip() and not target.strip().startswith(('http://', 'https://')):

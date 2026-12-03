@@ -36,6 +36,10 @@ Tunnel head launcher
 Supervised:
   pm2 start ecosystem.config.js
   pm2 logs tunnel-head
+
+A second head on this server, from its own file (own ports + token):
+  TUNNEL_ENV_FILE=heads/b.env ./run.sh
+  pm2 start ecosystem.config.js --only tunnel-head-b
 USAGE
 }
 
@@ -141,7 +145,7 @@ export PYTHONUNBUFFERED=1
 # "C:/Program Files/Git/ollama", and TUNNEL_FALLBACKS is mangled beyond repair.
 # Only values starting with "/" are affected - plain URLs come through intact.
 # Harmless on Linux, where the variable is simply unused. Separator is ";".
-export MSYS2_ENV_CONV_EXCL="TUNNEL_FALLBACKS;STREAMING_ROUTES;NO_AUTH_ROUTES"
+export MSYS2_ENV_CONV_EXCL="TUNNEL_FALLBACKS;TUNNEL_CLIENT_ROUTES;STREAMING_ROUTES;NO_AUTH_ROUTES"
 
 # Printed because picking the wrong interpreter is the most common cause of a
 # baffling failure a few lines later.
@@ -151,11 +155,21 @@ mkdir -p logs
 
 # server.py reads .env itself via python-dotenv; sourcing it here too makes
 # the values visible to this script (for the token check and the banner).
-if [ -f .env ]; then
+#
+# TUNNEL_ENV_FILE=heads/b.env ./run.sh starts a second head from its own file
+# (own ports, own token). server.py reads the same variable, so both agree.
+ENV_FILE="${TUNNEL_ENV_FILE:-.env}"
+if [ -f "$ENV_FILE" ]; then
     set -a
-    # shellcheck disable=SC1091
-    . ./.env
+    # shellcheck disable=SC1090
+    case "$ENV_FILE" in
+        /*) . "$ENV_FILE" ;;
+        *)  . "./$ENV_FILE" ;;
+    esac
     set +a
+elif [ -n "${TUNNEL_ENV_FILE:-}" ]; then
+    echo "[ERROR] TUNNEL_ENV_FILE=$TUNNEL_ENV_FILE does not exist" >&2
+    exit 1
 else
     echo "[warn] no .env found - copy .env.example to .env and edit it"
 fi
@@ -171,7 +185,7 @@ case "$MODE" in
             exit 1
         fi
         echo "==========================================================="
-        echo " Tunnel head"
+        echo " Tunnel head    (config: $ENV_FILE)"
         echo "==========================================================="
         echo " Public port  ${TUNNEL_PUBLIC_PORT:-9000}  /tunnel-agent  token-authenticated"
         echo " Local  port  ${TUNNEL_LOCAL_PORT:-9001}  forwarding     KEEP OFF THE INTERNET"

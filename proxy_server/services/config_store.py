@@ -72,14 +72,25 @@ SETTINGS_COLLECTION = os.getenv("PROXY_MONGO_SETTINGS_COLLECTION", "settings")
 #: Tunnel fields held in the database, with the env var each is seeded from.
 #: TUNNEL_TOKEN is among them by request. It is a credential rather than
 #: topology, so anyone with read access to this database can impersonate the
-#: GPU box - keep the database access-controlled, or set the token in .env
-#: instead, which still wins over whatever is stored here.
+#: GPU box - keep the database access-controlled, or clear the token field
+#: in the database so .env supplies it. A non-empty database value wins over
+#: .env (see load_tunnel), so setting it in .env alone is not enough.
 TUNNEL_FIELDS = {
     "server_url": "TUNNEL_SERVER_URL",
     "token": "TUNNEL_TOKEN",
     "client_name": "TUNNEL_CLIENT_NAME",
     "local_target": "TUNNEL_LOCAL_TARGET",
 }
+
+#: _id of this machine's tunnel document in SETTINGS_COLLECTION.
+#:
+#: Every Kingdom on the office network shares one Mongo by default, and the
+#: database wins over .env. With a single shared document, a second machine
+#: would ignore its own .env, dial with the first machine's name, and knock
+#: it off the tunnel head. Give each machine its own id - e.g.
+#: PROXY_MONGO_TUNNEL_ID=tunnel-office-pc - and each keeps its own settings.
+#: The default keeps the document an existing deployment already has.
+TUNNEL_DOC_ID = os.getenv("PROXY_MONGO_TUNNEL_ID", "").strip() or "tunnel"
 
 # Short on purpose. This runs during create_app, so a dead or firewalled Mongo
 # must fail fast rather than stall startup for the driver's 30s default.
@@ -390,7 +401,7 @@ def load_tunnel():
     """
     env = _tunnel_from_env()
     try:
-        doc = _settings().find_one({"_id": "tunnel"})
+        doc = _settings().find_one({"_id": TUNNEL_DOC_ID})
     except (ConfigStoreUnavailable, PyMongoError) as exc:
         logger.warning(f"config store: tunnel settings unavailable ({exc}) - using .env")
         return env, "env"
@@ -419,7 +430,7 @@ def save_tunnel(**fields):
         return load_tunnel()[0]
 
     changes["updated_at"] = _now()
-    _settings().update_one({"_id": "tunnel"}, {"$set": changes}, upsert=True)
+    _settings().update_one({"_id": TUNNEL_DOC_ID}, {"$set": changes}, upsert=True)
     return load_tunnel()[0]
 
 
@@ -430,7 +441,7 @@ def seed_tunnel_from_env():
     set through the admin panel.
     """
     col = _settings()
-    if col.find_one({"_id": "tunnel"}):
+    if col.find_one({"_id": TUNNEL_DOC_ID}):
         return False
 
     env = _tunnel_from_env()
@@ -438,7 +449,7 @@ def seed_tunnel_from_env():
         return False
 
     col.update_one(
-        {"_id": "tunnel"},
+        {"_id": TUNNEL_DOC_ID},
         {"$set": dict(env, updated_at=_now())},
         upsert=True,
     )
@@ -455,6 +466,7 @@ def describe_tunnel():
     settings, source = load_tunnel()
     return {
         "source": source,
+        "settings_id": TUNNEL_DOC_ID,
         "server_url": settings["server_url"],
         "client_name": settings["client_name"],
         "local_target": settings["local_target"],

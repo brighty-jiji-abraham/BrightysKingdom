@@ -75,6 +75,50 @@ function passThrough(names) {
   return out;
 }
 
+/**
+ * Extra heads on the same server: one per heads/<name>.env, each with its own
+ * ports and token, run as `tunnel-head-<name>`.
+ *
+ *     mkdir -p heads && cp .env.example heads/b.env    # set ports + token
+ *     pm2 start ecosystem.config.js --only tunnel-head-b
+ *
+ * Nothing is passed through from the shell for these: an exported
+ * TUNNEL_PUBLIC_PORT would otherwise put every head on the same port. The
+ * file is loaded with override for the same reason (see server.py).
+ */
+const HEADS_DIR = path.join(__dirname, 'heads');
+const EXTRA_HEADS = fs.existsSync(HEADS_DIR)
+  ? fs
+      .readdirSync(HEADS_DIR)
+      .filter((f) => /^[a-z0-9][a-z0-9-]*\.env$/i.test(f))
+      .map((f) => f.slice(0, -'.env'.length))
+  : [];
+
+function extraHead(name) {
+  return {
+    name: `tunnel-head-${name}`,
+    script: 'server.py',
+    cwd: __dirname,
+    interpreter: PYTHON,
+    exec_mode: 'fork',
+    instances: 1,
+    autorestart: true,
+    min_uptime: '10s',
+    max_restarts: 10,
+    restart_delay: 4000,
+    max_memory_restart: '500M',
+    time: true,
+    merge_logs: true,
+    out_file: `logs/tunnel-head-${name}.out.log`,
+    error_file: `logs/tunnel-head-${name}.err.log`,
+    env: {
+      PYTHONUNBUFFERED: '1',
+      TUNNEL_ENV_FILE: `heads/${name}.env`,
+      TUNNEL_HEAD_NAME: name,
+    },
+  };
+}
+
 module.exports = {
   apps: [
     {
@@ -116,8 +160,12 @@ module.exports = {
           'TUNNEL_FALLBACKS',
           'TUNNEL_FALLBACK_ON_ERROR',
           'TUNNEL_FALLBACK_STRIP_PREFIX',
+          'TUNNEL_POOL',
+          'TUNNEL_POOL_STRATEGY',
+          'TUNNEL_CLIENT_ROUTES',
         ]),
       },
     },
+    ...EXTRA_HEADS.map(extraHead),
   ],
 };

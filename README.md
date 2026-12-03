@@ -165,6 +165,19 @@ fail over to a configured HTTP upstream while the tunnel is down, and tracks
 connection history and availability at `/_tunnel/status`, `/_tunnel/metrics`
 and `/_tunnel/events`.
 
+It is not limited to one machine and one server:
+
+- **One head can serve several local machines.** Each machine attaches under
+  its own name, and the head sends each route to the machine that runs it.
+- **One machine can dial several heads**, so it is published on more than one
+  public server at once.
+- **On a shared network**, one gateway machine can tunnel for the others.
+
+See [Several machines, several servers](tunnel_server/README.md#several-machines-several-servers)
+for which setup fits which case. To see them working on one computer first,
+run the [tunnel demo](examples/tunnel/README.md):
+`kingdom/Scripts/python examples/tunnel/demo.py`.
+
 **See [`tunnel_server/README.md`](tunnel_server/README.md)** for setup,
 configuration and limits.
 
@@ -193,6 +206,7 @@ proxy_server/
   services/                Load balancing, health checks, metrics
   routes/                  Proxy and admin blueprints
 tunnel_server/             Tunnel head — self-contained, deployable alone
+examples/tunnel/           Multi-machine tunnel demo: two heads, two machines
 FrontEnd/Proxy-Management  Management UI (git submodule)
 run_gevent.py              Entrypoint (gevent + WebSocket support)
 start.bat / run.sh         Launchers

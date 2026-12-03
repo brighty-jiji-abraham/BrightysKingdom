@@ -118,7 +118,9 @@ Three endpoints, served on the private port only so they leak nothing publicly:
 `healthy` answers "can this head serve requests?", which stops being the same
 question as "is the tunnel up" once a fallback exists — serving via fallback is
 healthy but `degraded`. **Alert on `tunnel_online`, not `healthy`**, if you
-want to hear about the GPU box specifically.
+want to hear about the GPU box specifically. With several machines attached,
+`tunnel_online` means *any* of them — alert on `missing_clients` for a
+particular one (see [Watching several machines](#watching-several-machines)).
 
 `availability_percent` is the share of the head's lifetime with a client
 attached. A low number means the far end is flapping even when it happens to
@@ -190,6 +192,209 @@ are unaffected. It reconnects with exponential backoff (1s → 30s) on drops.
 
 Debug it standalone with `python -m proxy_server.core.tunnel_client`.
 
+## Several machines, several servers
+
+Any number of local machines can attach to one head, and one machine can
+attach to any number of heads.
+
+To see these setups working before you configure real servers, run the
+[demo](../examples/tunnel/README.md). It starts two heads and two machines on
+one computer, checks each setup, and prints the settings it uses:
+
+```bash
+kingdom/Scripts/python examples/tunnel/demo.py      # from the repo root; ./kingdom/bin/python on Linux/macOS
+```
+
+Pick the row that matches your setup:
+
+| Public servers | Local machines | Where they are | Use |
+|---|---|---|---|
+| 1 | 1 | — | The setup above |
+| 1 | several | different networks | [A. Each machine dials the head](#a-each-machine-dials-the-head) |
+| 1 | several | same network | [B. One gateway machine](#b-one-gateway-machine-same-network) — or A plus [shared Mongo](#machines-sharing-one-mongo) |
+| 2+ | 1 | — | [C. One machine, several heads](#c-one-machine-several-heads) |
+| 2+ | several | different networks | A + C: every machine lists every head |
+| 2+ | several | same network | B + C: the gateway lists every head — or A + C plus [shared Mongo](#machines-sharing-one-mongo) |
+| 1, but isolated | several | any | [D. Several heads on one server](#d-several-heads-on-one-server) |
+
+The rules that apply in every case:
+
+- **Every machine needs its own `TUNNEL_CLIENT_NAME`.** The head keeps one
+  connection per name. If two machines use the same name, they keep knocking
+  each other off, and the head logs `two machines are probably using the same
+  TUNNEL_CLIENT_NAME`. If it is left empty, the computer's name is used.
+- Each machine still runs its own Kingdom (`run_gevent.py`). The tunnel client
+  forwards to that Kingdom, never to a service directly.
+
+### How the head picks a machine
+
+When a request reaches a head's local port, the head checks these in order:
+
+1. **An explicit address.** `/@office-pc/app2/x` goes to `office-pc` as
+   `/app2/x`. The `/@name` part is removed. Sending the header
+   `X-Tunnel-Client: office-pc` does the same without changing the path.
+2. **`TUNNEL_CLIENT_ROUTES`.** `/app2=office-pc,/ollama=gpu-a|gpu-b` pins each
+   route to the machine (or machines) that run it. Callers keep using plain
+   `/app2/...` paths, and the prefix is kept because it is the Kingdom's own
+   route.
+3. **The pool.** Everything else goes to `TUNNEL_POOL`, a list of machines in
+   priority order. If it is empty, every connected machine is in the pool,
+   ordered by name.
+
+If more than one machine can serve a request, `TUNNEL_POOL_STRATEGY` chooses:
+
+| Strategy | Picks | Safe for |
+|---|---|---|
+| `failover` (default) | The first connected machine in order | Everything, including Socket.IO |
+| `round_robin` | Each machine in turn | Stateless routes only (Ollama, plain APIs) |
+| `least_busy` | The machine with the fewest requests in flight | Stateless routes only |
+
+`round_robin` and `least_busy` can send a Socket.IO polling request and its
+WebSocket upgrade to different machines, which breaks the session. Only use
+them on routes that are stateless, and pin stateful routes to one machine with
+`TUNNEL_CLIENT_ROUTES`.
+
+If the chosen machine cannot be reached, the head tries the next eligible
+machine before giving up. It only does this while nothing has been sent back
+to the caller yet, and for errors and timeouts only when
+`TUNNEL_FALLBACK_ON_ERROR` is on. After that, `TUNNEL_FALLBACKS` applies as
+before. Every response says which machine served it, in the
+`X-Tunnel-Client` header.
+
+### A. Each machine dials the head
+
+For example, a GPU box at home and an office PC, on different networks,
+running different services.
+
+Head (`tunnel_server/.env`):
+```
+TUNNEL_TOKEN=<shared token>
+TUNNEL_CLIENT_ROUTES=/ollama=gpu-box,/app1=office-pc,/app2=office-pc
+```
+
+GPU box (Kingdom `.env`):
+```
+TUNNEL_SERVER_URL=wss://tunnel.example.com/tunnel-agent
+TUNNEL_TOKEN=<shared token>
+TUNNEL_CLIENT_NAME=gpu-box
+```
+
+Office PC: the same, but with `TUNNEL_CLIENT_NAME=office-pc`.
+
+Callers keep using `http://host.docker.internal:9001/ollama/...` and
+`.../app1/...`, and the head sends each request to the right machine. Any
+machine can also be reached directly with `/@gpu-box/...`.
+
+If two machines run the same service, list both with `|`, for example
+`/ollama=gpu-a|gpu-b`. Leave the strategy on `failover` for a primary and a
+standby, or set `round_robin` to spread the load.
+
+### B. One gateway machine (same network)
+
+When the machines share a network, only one of them needs a tunnel. That
+machine's Kingdom already load-balances, so add the other machines' services
+to it as ordinary backends using their LAN addresses:
+
+```bash
+curl -X POST http://localhost:2000/admin/backends/add \
+  -H "X-API-Key: $MASTER_API_KEY" -H "Content-Type: application/json" \
+  -d '{"route": "/app2", "url": "http://192.168.1.20:5000"}'
+
+# the same service on two machines: load-balanced and health-checked
+curl -X POST http://localhost:2000/admin/backends/add \
+  -H "X-API-Key: $MASTER_API_KEY" -H "Content-Type: application/json" \
+  -d '{"route": "/ollama", "url": "http://192.168.1.21:11434"}'
+```
+
+You can also do this from the admin UI. Routes are stored in MongoDB once it
+holds any, so editing `APP2_URLS` in `.env` has no effect on an existing
+deployment. Use the panel or the API.
+
+On each of the other machines:
+
+- **Listen on the LAN, not on loopback.** Ollama binds to `127.0.0.1` by
+  default. Set `OLLAMA_HOST=0.0.0.0` and restart it.
+- **Allow the gateway through the firewall**, and only the gateway.
+- **No tunnel is needed there.** Those machines do not need to run the Kingdom
+  either.
+
+The cost is that the gateway is a single point of failure: if it goes down,
+every machine behind it becomes unreachable. If you need the machines to stay
+reachable independently, use A instead.
+
+### C. One machine, several heads
+
+List every head, separated by commas. The machine holds one tunnel to each,
+so if one public server goes down, the machine stays published on the others.
+
+```
+TUNNEL_SERVER_URL=wss://a.example.com/tunnel-agent,wss://b.example.com/tunnel-agent
+TUNNEL_TOKEN=token-for-a,token-for-b
+TUNNEL_CLIENT_NAME=gpu-box
+```
+
+`TUNNEL_TOKEN` can be one token for every head, or one per head in the same
+order. Each connection reconnects on its own. `GET /admin/tunnel` returns a
+summary of all of them: `connected` is true while any one is up, and
+`servers_connected`/`servers_total` give the counts. The `servers` field lists
+each connection separately. Adding or removing a server in the admin panel
+takes effect immediately.
+
+To combine this with A or B, set each head up as in A (or give the gateway in
+B this list of servers).
+
+### D. Several heads on one server
+
+To keep machines fully apart on one public server (separate tokens, separate
+ports), run one head per group from the same folder:
+
+```bash
+mkdir -p heads
+cp .env.example heads/b.env
+# in heads/b.env: TUNNEL_TOKEN=<its own>, TUNNEL_PUBLIC_PORT=9010, TUNNEL_LOCAL_PORT=9011
+
+TUNNEL_ENV_FILE=heads/b.env ./run.sh               # foreground
+pm2 start ecosystem.config.js --only tunnel-head-b  # supervised
+```
+
+The ecosystem file creates a `tunnel-head-<name>` app for each
+`heads/<name>.env`. A named file is loaded with override, so a `TUNNEL_TOKEN`
+or port exported in your shell cannot leak into every head. If the named file
+is missing, the head refuses to start instead of falling back to the default
+ports. `heads/*.env` is gitignored. Open each head's public port and firewall
+each head's local port, just as for the first head.
+
+### Machines sharing one Mongo
+
+The Kingdom stores its tunnel settings in MongoDB, and those settings take
+precedence over `.env`. Every machine on the office network uses the same
+Mongo by default. Without a fix, a second machine reads the first machine's
+settings, ignores its own `.env`, dials with the first machine's name, and
+knocks it off the head. Give each machine its own settings document:
+
+```
+PROXY_MONGO_TUNNEL_ID=tunnel-office-pc
+```
+
+Its `.env` values are copied into that document on first start. Routes
+(`backends`) are still shared. If the machines need different route tables,
+also give each one its own `PROXY_MONGO_COLLECTION`.
+
+### Watching several machines
+
+On each head, `/_tunnel/status` returns:
+
+- `clients`: every machine attached right now.
+- `missing_clients`: machines named in `TUNNEL_POOL` or `TUNNEL_CLIENT_ROUTES`
+  that are not attached. If any are missing, `degraded` is set.
+- `routing`: how this head routes requests.
+
+`/_tunnel/metrics` has availability, connection counts and the last disconnect
+reason for each machine, under `clients`. A machine that has left stays listed
+there. **To get alerted about one particular machine, watch
+`missing_clients`**: `tunnel_online` stays true as long as any machine is
+attached.
+
 ## Pointing the chatbot at Ollama
 
 In the chatbot's `.env` on the production server:
@@ -209,7 +414,7 @@ nothing for that tenant.
 
 | Variable | Where | Default | Meaning |
 |---|---|---|---|
-| `TUNNEL_TOKEN` | both | *(none — required)* | Shared secret |
+| `TUNNEL_TOKEN` | both | *(none — required)* | Shared secret. On a client dialling several heads: one for all, or one per head in order |
 | `TUNNEL_PUBLIC_PORT` | server | `9000` | Agent WebSocket |
 | `TUNNEL_LOCAL_PORT` | server | `9001` | Forwarding surface |
 | `TUNNEL_PUBLIC_BIND` / `TUNNEL_LOCAL_BIND` | server | `0.0.0.0` | Bind addresses |
@@ -220,7 +425,14 @@ nothing for that tenant.
 | `TUNNEL_FALLBACK_ON_ERROR` | server | `true` | Also fail over on timeout/error, not just an absent client |
 | `TUNNEL_FALLBACK_STRIP_PREFIX` | server | `true` | Remove the route prefix before calling the fallback |
 | `TUNNEL_FALLBACK_READ_TIMEOUT` | server | `600` | Read timeout for the fallback upstream |
-| `TUNNEL_SERVER_URL` | client | *(empty — local-only)* | Where to dial |
+| `TUNNEL_CLIENT_ROUTES` | server | *(none)* | `/prefix=name\|name,...` — which machine(s) serve which route |
+| `TUNNEL_POOL` | server | *(every connected machine)* | Machines for unrouted traffic, in priority order |
+| `TUNNEL_POOL_STRATEGY` | server | `failover` | `failover`, `round_robin` or `least_busy` |
+| `TUNNEL_ENV_FILE` | server | `.env` | Run this head from another file, e.g. `heads/b.env` — see D above |
+| `TUNNEL_HEAD_NAME` | server | env file name, else `main` | Shown in `/_tunnel/status` |
+| `TUNNEL_SERVER_URL` | client | *(empty — local-only)* | Where to dial. Comma-separate to dial several heads |
+| `TUNNEL_CLIENT_NAME` | client | computer name | Must be unique per machine on a head |
+| `PROXY_MONGO_TUNNEL_ID` | client | `tunnel` | This machine's settings document when machines share one Mongo |
 | `TUNNEL_LOCAL_TARGET` | client | `http://127.0.0.1:2000` | The Kingdom itself |
 | `TUNNEL_READ_TIMEOUT` | client | `600` | Long enough for `/api/pull` |
 | `TUNNEL_WS_CONNECT_TIMEOUT` | client | `20` | Backend WebSocket connect only — cleared afterwards so idle sockets are not reaped |
@@ -273,6 +485,26 @@ Tested end-to-end over the full chain against real Ollama (`qwen2.5:14b`,
 - HTTP and WebSocket traffic coexist on one tunnel
 - Clean close releases the session on both ends (`websockets: 0`)
 
+**Several machines and servers** — tested with two heads and two machines,
+each machine dialling both heads with a different token for each. The test is
+[`examples/tunnel/demo.py`](../examples/tunnel/demo.py); run it again after
+changing the head or the client:
+- Both machines attach to both heads
+- A request with no address goes to the first machine (`failover`). `/app2`
+  follows `TUNNEL_CLIENT_ROUTES` to the other machine and keeps its prefix
+- `/@machine-b/...` (any letter case) and `X-Tunnel-Client: machine-b` reach
+  machine B. The `/@` part is removed and the header is not forwarded
+- An unknown or offline machine gets a 503 that names it
+- WebSockets follow `/@name/` addresses and `TUNNEL_CLIENT_ROUTES` too
+- On the `round_robin` head, requests alternate between the machines
+- A second process using the same name does not count as a disconnect in the
+  head's tracking
+- When one machine drops, its traffic moves to the other. When both drop:
+  `no tunnel client is connected`, and each machine's history is kept in
+  `/_tunnel/metrics`
+- A head started from `TUNNEL_ENV_FILE` uses that file's ports and token, even
+  when other values are exported in the shell
+
 ## Limits
 
 **Large uploads are buffered.** The request body is read whole and base64'd
@@ -312,6 +544,12 @@ with its embedding provider and dimension and refuses to load on a mismatch.
 1024 — serving the wrong tag means rebuilding every tenant index. Match what
 production was already using.
 
-**One client at a time.** A second client connecting displaces the first
-(last-writer-wins), which is what you want after a network blip but means two
-machines sharing a token will fight.
+**One connection per client name.** A head accepts any number of machines,
+but only one connection for each `TUNNEL_CLIENT_NAME`. When a second
+connection arrives under the same name, it replaces the first (the newer one
+wins). That is what you want after a network blip, when the old socket has not
+been cleaned up yet. But it means two machines with the same name will keep
+knocking each other off. The head logs a warning and records a
+`name_conflict` event when the second connection comes from a different
+address. If several Kingdoms share one Mongo, check `PROXY_MONGO_TUNNEL_ID`
+first: that is the usual way two machines end up with the same name.

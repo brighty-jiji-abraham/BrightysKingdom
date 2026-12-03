@@ -87,6 +87,37 @@ function passThrough(names) {
   return out;
 }
 
+/**
+ * Extra tunnel heads on the same public server, one per
+ * tunnel_server/heads/<name>.env, run as `tunnel-head-<name>`. Each file holds
+ * that head's own ports and token. Nothing is passed through from the shell
+ * for these - an exported port would put every head on the same one.
+ */
+const fs = require('fs');
+const path = require('path');
+
+const HEADS_DIR = path.join(__dirname, 'tunnel_server', 'heads');
+const EXTRA_HEADS = fs.existsSync(HEADS_DIR)
+  ? fs
+      .readdirSync(HEADS_DIR)
+      .filter((f) => /^[a-z0-9][a-z0-9-]*\.env$/i.test(f))
+      .map((f) => f.slice(0, -'.env'.length))
+  : [];
+
+const extraHeads = EXTRA_HEADS.map((name) => ({
+  ...common,
+  name: `tunnel-head-${name}`,
+  script: 'tunnel_server/server.py',
+  out_file: `logs/tunnel-head-${name}.out.log`,
+  error_file: `logs/tunnel-head-${name}.err.log`,
+  env: {
+    ...common.env,
+    // Relative to tunnel_server/, where server.py lives.
+    TUNNEL_ENV_FILE: `heads/${name}.env`,
+    TUNNEL_HEAD_NAME: name,
+  },
+}));
+
 module.exports = {
   apps: [
     {
@@ -108,9 +139,14 @@ module.exports = {
           'TUNNEL_FIRST_BYTE_TIMEOUT',
           'TUNNEL_IDLE_TIMEOUT',
           'TUNNEL_WS_OPEN_TIMEOUT',
+          'TUNNEL_FALLBACKS',
+          'TUNNEL_POOL',
+          'TUNNEL_POOL_STRATEGY',
+          'TUNNEL_CLIENT_ROUTES',
         ]),
       },
     },
+    ...extraHeads,
     {
       ...common,
       name: 'kingdom',
@@ -129,6 +165,7 @@ module.exports = {
           'TUNNEL_LOCAL_TARGET',
           'PROXY_MONGO_URL',
           'PROXY_MONGO_DB',
+          'PROXY_MONGO_TUNNEL_ID',
         ]),
       },
     },

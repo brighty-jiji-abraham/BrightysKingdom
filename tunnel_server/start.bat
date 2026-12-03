@@ -38,7 +38,15 @@ if /i "%MODE%"=="token" goto :run_token
 
 if not exist "logs" mkdir "logs"
 
-if exist ".env" goto :got_env
+REM TUNNEL_ENV_FILE=heads\b.env runs a second head from its own file (own
+REM ports, own token). server.py reads the same variable, so both agree.
+set "ENV_FILE=.env"
+if not "%TUNNEL_ENV_FILE%"=="" set "ENV_FILE=%TUNNEL_ENV_FILE%"
+if exist "%ENV_FILE%" goto :got_env
+if "%TUNNEL_ENV_FILE%"=="" goto :no_env
+echo [ERROR] TUNNEL_ENV_FILE=%TUNNEL_ENV_FILE% does not exist
+exit /b 1
+:no_env
 echo [warn] no .env file found - copy .env.example to .env and edit it
 :got_env
 
@@ -81,13 +89,13 @@ REM came from .env - a banner that names a port the head is not listening on
 REM is worse than no banner.
 set "PUB_PORT=9000"
 set "LOC_PORT=9001"
-call :read_env ".env" TUNNEL_PUBLIC_PORT PUB_PORT
-call :read_env ".env" TUNNEL_LOCAL_PORT LOC_PORT
+call :read_env "%ENV_FILE%" TUNNEL_PUBLIC_PORT PUB_PORT
+call :read_env "%ENV_FILE%" TUNNEL_LOCAL_PORT LOC_PORT
 
 REM Same resolution as run.sh: environment first, then .env. server.py checks
 REM this too, but failing here says what to do about it.
 if not "%TUNNEL_TOKEN%"=="" goto :start_ok
-call :read_env ".env" TUNNEL_TOKEN TUNNEL_TOKEN
+call :read_env "%ENV_FILE%" TUNNEL_TOKEN TUNNEL_TOKEN
 if not "%TUNNEL_TOKEN%"=="" goto :start_ok
 echo [ERROR] TUNNEL_TOKEN is not set - checked the environment and .env.
 echo         Without it the head refuses every client.
@@ -97,7 +105,7 @@ exit /b 1
 :start_ok
 
 echo ===========================================================
-echo  Tunnel head
+echo  Tunnel head    (config: %ENV_FILE%)
 echo ===========================================================
 echo  Public port  %PUB_PORT%  /tunnel-agent   token-authenticated
 echo  Local  port  %LOC_PORT%  forwarding      KEEP OFF THE INTERNET

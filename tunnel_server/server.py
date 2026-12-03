@@ -17,6 +17,20 @@ service its BACKEND_ROUTES map to, and streamed back.
 The local machine needs no public IP, no port forward, no inbound firewall
 rule. Only this server does.
 
+MANY LOCAL MACHINES
+-------------------
+Any number of Kingdoms can be attached at once, one per client name (the
+TUNNEL_CLIENT_NAME each sends in its hello). A request picks its machine by,
+in order:
+
+  1. an explicit address:  /@<name>/rest/of/path   or   X-Tunnel-Client: <name>
+  2. TUNNEL_CLIENT_ROUTES: /app2=office-pc,/ollama=gpu-a|gpu-b
+  3. the pool:             TUNNEL_POOL (default: every connected client)
+
+Where several machines can serve a request, TUNNEL_POOL_STRATEGY picks one:
+failover (default), round_robin or least_busy. One client connected and
+nothing configured behaves exactly as a single-client head always did.
+
 TWO PORTS, ON PURPOSE
 ---------------------
 The forwarding surface has no authentication — it cannot have any, because the
@@ -60,6 +74,7 @@ import collections
 import hmac
 import json
 import os
+import re
 import sys
 import time
 import uuid
@@ -76,20 +91,48 @@ from gevent.pywsgi import WSGIServer  # noqa: E402
 from gevent.queue import Empty, Queue  # noqa: E402
 from geventwebsocket.handler import WebSocketHandler  # noqa: E402
 
-try:
-    # Optional: lets run.sh / a bare `python server.py` pick up a .env on the
-    # server. Kept optional so this file stays runnable with only flask,
-    # gevent and gevent-websocket installed. PM2 supplies env directly.
-    from dotenv import load_dotenv
-
-    load_dotenv()
-except ImportError:
-    pass
-
 # log() is defined here rather than further down because the configuration
 # below parses TUNNEL_FALLBACKS at import time and reports bad entries.
 def log(message):
     print(f"[{time.strftime('%H:%M:%S')}] {message}", flush=True)
+
+
+def _load_env():
+    """Load this head's .env.
+
+    TUNNEL_ENV_FILE names a different file, which is how several heads run
+    from one folder (heads/<name>.env, each its own ports and token). That
+    file is loaded with override: it is the instance's whole identity, and a
+    TUNNEL_TOKEN or port exported in the shell that started pm2 would
+    otherwise leak into every head and make them collide. A named file that
+    is missing is fatal for the same reason - falling back to the defaults
+    would start a second head on the first one's ports.
+    """
+    env_file = os.getenv("TUNNEL_ENV_FILE", "").strip()
+    try:
+        # Optional: lets run.sh / a bare `python server.py` pick up a .env on
+        # the server. Kept optional so this file stays runnable with only
+        # flask, gevent and gevent-websocket installed.
+        from dotenv import load_dotenv
+    except ImportError:
+        if env_file:
+            log(f"!! TUNNEL_ENV_FILE={env_file} is set but python-dotenv is not installed")
+            sys.exit(1)
+        return
+
+    if not env_file:
+        load_dotenv()
+        return
+
+    if not os.path.isabs(env_file):
+        env_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), env_file)
+    if not os.path.isfile(env_file):
+        log(f"!! TUNNEL_ENV_FILE points at {env_file}, which does not exist")
+        sys.exit(1)
+    load_dotenv(env_file, override=True)
+
+
+_load_env()
 
 
 # --- configuration ----------------------------------------------------------
@@ -128,6 +171,20 @@ def _flag(name, default="false"):
     return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
 
 
+def _mangled(raw, variable):
+    """True when Git Bash has rewritten a "/prefix=..." value into a path.
+
+    Git Bash rewrites values starting with "/" into Windows paths before a
+    native python.exe ever sees them. Detect the wreckage and say so, rather
+    than reporting a dozen "bad prefix" lines that explain nothing.
+    """
+    if "Program Files" in raw or ";" in raw:
+        log(f"!! {variable} looks mangled by MSYS path conversion: {raw!r}")
+        log("!! run via ./run.sh, which sets MSYS2_ENV_CONV_EXCL, or use cmd instead")
+        return True
+    return False
+
+
 def _parse_fallbacks(raw):
     """Parse TUNNEL_FALLBACKS into [(prefix, base_url)], longest prefix first.
 
@@ -137,12 +194,7 @@ def _parse_fallbacks(raw):
     over a general /ollama one.
     """
     raw = raw or ""
-    # Git Bash rewrites values starting with "/" into Windows paths before a
-    # native python.exe ever sees them. Detect the wreckage and say so, rather
-    # than reporting a dozen "bad prefix" lines that explain nothing.
-    if "Program Files" in raw or ";" in raw:
-        log(f"!! TUNNEL_FALLBACKS looks mangled by MSYS path conversion: {raw!r}")
-        log("!! run via ./run.sh, which sets MSYS2_ENV_CONV_EXCL, or use cmd instead")
+    if _mangled(raw, "TUNNEL_FALLBACKS"):
         return []
 
     parsed = []
@@ -175,6 +227,75 @@ FALLBACK_READ_TIMEOUT = int(os.getenv("TUNNEL_FALLBACK_READ_TIMEOUT", "600"))
 #: which is the common case.
 STRIP_FALLBACK_PREFIX = _flag("TUNNEL_FALLBACK_STRIP_PREFIX", "true")
 
+#: Shown in /_tunnel/status, so with several heads on one server you can tell
+#: which one answered. Defaults to the env file's name, else "main".
+HEAD_NAME = (
+    os.getenv("TUNNEL_HEAD_NAME", "").strip()
+    or os.path.splitext(os.path.basename(os.getenv("TUNNEL_ENV_FILE", "").strip()))[0]
+    or "main"
+)
+
+
+# --- several local machines -------------------------------------------------
+
+#: A client name usable in a /@<name>/ URL. Names are matched
+#: case-insensitively, because Windows reports COMPUTERNAME in capitals and
+#: nobody types it that way.
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+#: Header that addresses one machine without changing the path.
+ADDRESS_HEADER = "X-Tunnel-Client"
+
+
+def _key(name):
+    return str(name or "").strip().lower()
+
+
+def _parse_names(raw):
+    return [_key(n) for n in (raw or "").replace("|", ",").split(",") if _key(n)]
+
+
+def _parse_client_routes(raw):
+    """Parse TUNNEL_CLIENT_ROUTES into [(prefix, [client keys])], longest first.
+
+    Format:  /app2=office-pc,/ollama=gpu-a|gpu-b
+
+    Pins a route to the machine(s) that actually run it, so callers keep using
+    plain paths (/app2/...) while the head knows which Kingdom has /app2. The
+    prefix is NOT stripped: it is the Kingdom's own route.
+    """
+    raw = raw or ""
+    if _mangled(raw, "TUNNEL_CLIENT_ROUTES"):
+        return []
+
+    parsed = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        prefix, sep, names = part.partition("=")
+        prefix = prefix.strip().rstrip("/")
+        keys = [_key(n) for n in names.split("|") if _key(n)]
+        if not sep or not prefix.startswith("/") or not keys:
+            log(f"!! ignoring TUNNEL_CLIENT_ROUTES entry {part!r} - expected /prefix=name|name")
+            continue
+        parsed.append((prefix, keys))
+    parsed.sort(key=lambda pair: len(pair[0]), reverse=True)
+    return parsed
+
+
+#: Machines that serve requests no address or route claims, in priority
+#: order. Empty means every connected client, in name order.
+POOL = _parse_names(os.getenv("TUNNEL_POOL", ""))
+CLIENT_ROUTES = _parse_client_routes(os.getenv("TUNNEL_CLIENT_ROUTES", ""))
+
+POOL_STRATEGIES = ("failover", "round_robin", "least_busy")
+POOL_STRATEGY = os.getenv("TUNNEL_POOL_STRATEGY", "failover").strip().lower() or "failover"
+if POOL_STRATEGY not in POOL_STRATEGIES:
+    log(f"!! TUNNEL_POOL_STRATEGY={POOL_STRATEGY!r} is not one of "
+        f"{', '.join(POOL_STRATEGIES)} - using failover")
+    POOL_STRATEGY = "failover"
+
 
 
 # ============================================================================
@@ -197,16 +318,22 @@ class Tracker:
         self.events = collections.deque(maxlen=self.MAX_EVENTS)
         self.counters = collections.Counter()
 
+        # Head-wide figures. "Connected" means at least one client attached.
         self.connections = 0
         self.disconnects = 0
-        self.connected_since = None      # None while offline
+        self.connected_since = None      # None while no client is attached
         self.last_connected_at = None
         self.last_disconnected_at = None
         self.last_disconnect_reason = None
-        self.client_name = None
+        self.last_disconnect_client = None
+        self.online = set()              # keys of attached clients
         # Accumulated connected time from *completed* sessions only; the
         # in-progress one is added on read so the number never goes stale.
         self._uptime_closed = 0.0
+
+        # The same accounting per machine, kept after it leaves so a box that
+        # has gone quiet still shows when it was last seen and why it left.
+        self.per_client = {}
 
     # -- recording ---------------------------------------------------------
 
@@ -222,27 +349,91 @@ class Tracker:
     def count(self, name, amount=1):
         self.counters[name] += amount
 
-    def on_connect(self, name):
-        self.connections += 1
-        self.connected_since = time.time()
-        self.last_connected_at = self.connected_since
-        self.client_name = name
-        downtime = ""
-        if self.last_disconnected_at:
-            gap = int(self.connected_since - self.last_disconnected_at)
-            downtime = f" after {gap}s offline"
-        self.record("connect", f"client '{name}' connected{downtime}")
+    def _client_record(self, key, name):
+        rec = self.per_client.get(key)
+        if rec is None:
+            rec = self.per_client[key] = {
+                "name": name,
+                "first_seen_at": time.time(),
+                "connections": 0,
+                "disconnects": 0,
+                "connected_since": None,
+                "last_connected_at": None,
+                "last_disconnected_at": None,
+                "last_disconnect_reason": None,
+                "last_address": None,
+                "uptime_closed": 0.0,
+                "served": 0,
+            }
+        rec["name"] = name
+        return rec
 
-    def on_disconnect(self, name, reason):
+    def on_connect(self, key, name, address):
+        """A machine that was not attached has attached."""
+        now = time.time()
+        self.connections += 1
+        self.last_connected_at = now
+        if not self.online:
+            self.connected_since = now
+        self.online.add(key)
+
+        rec = self._client_record(key, name)
+        rec["connections"] += 1
+        rec["connected_since"] = now
+        rec["last_connected_at"] = now
+        rec["last_address"] = address
+
+        downtime = ""
+        if rec["last_disconnected_at"]:
+            downtime = f" after {int(now - rec['last_disconnected_at'])}s offline"
+        self.record("connect", f"client '{name}' connected from {address}{downtime}")
+
+    def on_replace(self, key, name, old_address, address):
+        """A machine reconnected before its old socket was reaped.
+
+        It never stopped being attached, so the uptime clock keeps running;
+        only the connection count moves.
+        """
+        self.connections += 1
+        self.last_connected_at = time.time()
+        rec = self._client_record(key, name)
+        rec["connections"] += 1
+        rec["last_connected_at"] = self.last_connected_at
+        rec["last_address"] = address
+        if old_address != address:
+            self.count("name_conflicts")
+            self.record(
+                "name_conflict",
+                f"client '{name}' connected from {address} while already attached "
+                f"from {old_address} - two machines may share this name",
+            )
+        else:
+            self.record("displaced", f"client '{name}' replaced by a newer connection")
+
+    def on_disconnect(self, key, name, reason):
         now = time.time()
         self.disconnects += 1
-        if self.connected_since:
-            self._uptime_closed += now - self.connected_since
-        self.connected_since = None
         self.last_disconnected_at = now
         self.last_disconnect_reason = reason
-        self.client_name = None
+        self.last_disconnect_client = name
+        self.online.discard(key)
+        if not self.online and self.connected_since:
+            self._uptime_closed += now - self.connected_since
+            self.connected_since = None
+
+        rec = self._client_record(key, name)
+        rec["disconnects"] += 1
+        if rec["connected_since"]:
+            rec["uptime_closed"] += now - rec["connected_since"]
+        rec["connected_since"] = None
+        rec["last_disconnected_at"] = now
+        rec["last_disconnect_reason"] = reason
         self.record("disconnect", f"client '{name}' left: {reason}")
+
+    def on_served(self, key):
+        rec = self.per_client.get(key)
+        if rec is not None:
+            rec["served"] += 1
 
     # -- reporting ---------------------------------------------------------
 
@@ -250,27 +441,63 @@ class Tracker:
         live = (time.time() - self.connected_since) if self.connected_since else 0.0
         return self._uptime_closed + live
 
+    @staticmethod
+    def _ts(value):
+        return int(value) if value else None
+
+    def client_snapshot(self, rec):
+        now = time.time()
+        live = (now - rec["connected_since"]) if rec["connected_since"] else 0.0
+        up = rec["uptime_closed"] + live
+        seen = max(now - rec["first_seen_at"], 1e-9)
+        return {
+            "name": rec["name"],
+            "online": rec["connected_since"] is not None,
+            "address": rec["last_address"],
+            "first_seen_at": int(rec["first_seen_at"]),
+            "connected_since": self._ts(rec["connected_since"]),
+            "last_connected_at": self._ts(rec["last_connected_at"]),
+            "last_disconnected_at": self._ts(rec["last_disconnected_at"]),
+            "last_disconnect_reason": rec["last_disconnect_reason"],
+            "connections": rec["connections"],
+            "disconnects": rec["disconnects"],
+            "requests_served": rec["served"],
+            # Measured from when this head first saw the machine, so a box
+            # that joined late is not penalised for time before it existed.
+            "availability_percent": round(100.0 * up / seen, 2),
+            "uptime_seconds": int(up),
+        }
+
     def snapshot(self):
         total = max(time.time() - self.started_at, 1e-9)
         up = self.uptime_seconds()
+        online = sorted(
+            self.per_client[k]["name"] for k in self.online if k in self.per_client
+        )
         return {
             "head_started_at": int(self.started_at),
             "head_uptime_seconds": int(total),
-            "tunnel_connected": self.connected_since is not None,
-            "current_client": self.client_name,
-            "connected_since": int(self.connected_since) if self.connected_since else None,
-            "last_connected_at": int(self.last_connected_at) if self.last_connected_at else None,
-            "last_disconnected_at": (
-                int(self.last_disconnected_at) if self.last_disconnected_at else None
-            ),
+            "tunnel_connected": bool(self.online),
+            "connected_clients": online,
+            # Kept for anything that read the single-client shape.
+            "current_client": ", ".join(online) or None,
+            "connected_since": self._ts(self.connected_since),
+            "last_connected_at": self._ts(self.last_connected_at),
+            "last_disconnected_at": self._ts(self.last_disconnected_at),
             "last_disconnect_reason": self.last_disconnect_reason,
+            "last_disconnect_client": self.last_disconnect_client,
             "connections": self.connections,
             "disconnects": self.disconnects,
-            # Share of the head's lifetime with a client attached. Low values
-            # mean the far end is flapping even if it happens to be up now.
+            # Share of the head's lifetime with at least one client attached.
+            # Low values mean the far end is flapping even if it is up now.
+            # Per-machine figures are under "clients".
             "availability_percent": round(100.0 * up / total, 2),
             "tunnel_uptime_seconds": int(up),
             "tunnel_downtime_seconds": int(max(total - up, 0)),
+            "clients": {
+                rec["name"]: self.client_snapshot(rec)
+                for rec in sorted(self.per_client.values(), key=lambda r: r["name"].lower())
+            },
             "counters": dict(self.counters),
         }
 
@@ -285,9 +512,11 @@ tracker = Tracker()
 class TunnelClient:
     """One connected Kingdom and its in-flight requests."""
 
-    def __init__(self, ws, name):
+    def __init__(self, ws, name, address=None):
         self.ws = ws
-        self.name = name or "unnamed"
+        self.name = (str(name or "").strip() or "unnamed")[:64]
+        self.key = _key(self.name)
+        self.address = address
         self.connected_at = time.time()
         self.served = 0
         self.closed = False
@@ -344,9 +573,14 @@ class TunnelClient:
             queue.put(("close", reason))
         self.ws_sessions.clear()
 
+    def load(self):
+        return len(self.pending) + len(self.ws_sessions)
+
     def stats(self):
         return {
             "name": self.name,
+            "online": not self.closed,
+            "address": self.address,
             "connected_at": int(self.connected_at),
             "uptime_seconds": int(time.time() - self.connected_at),
             "in_flight": len(self.pending),
@@ -368,59 +602,155 @@ class TunnelError(Exception):
 
 
 class Tunnel:
+    """Every attached Kingdom, one per client name."""
+
     def __init__(self):
-        self.client = None
+        self.clients = {}                       # key -> TunnelClient
         self._lock = Semaphore()
+        self._turns = collections.Counter()     # round-robin position per group
 
-    def register(self, ws, name):
-        """Attach a client, displacing any previous one.
+    def register(self, ws, name, address=None):
+        """Attach a client. A second socket under the same name displaces the first.
 
-        Last writer wins on purpose: after a network blip the stale connection
-        may not be reaped yet, and the fresh socket should take over rather
-        than have requests dispatched into a dead one.
+        Last writer wins per name, on purpose: after a network blip the stale
+        connection may not be reaped yet, and the fresh socket should take over
+        rather than have requests dispatched into a dead one. Different names
+        coexist - that is what lets several machines share one head.
         """
+        client = TunnelClient(ws, name, address)
         with self._lock:
-            previous = self.client
-            self.client = TunnelClient(ws, name)
-            log(f"client '{self.client.name}' connected")
-        tracker.on_connect(self.client.name)
+            previous = self.clients.get(client.key)
+            self.clients[client.key] = client
 
-        if previous is not None and not previous.closed:
-            log(f"displacing previous client '{previous.name}'")
-            tracker.record("displaced", f"client '{previous.name}' replaced by a newer connection")
+        if previous is None:
+            log(f"client '{client.name}' connected from {address} "
+                f"({len(self.clients)} attached)")
+            tracker.on_connect(client.key, client.name, address)
+        else:
+            if previous.address != address:
+                log(f"!! client '{client.name}' connected from {address} while already "
+                    f"attached from {previous.address}")
+                log("!! two machines are probably using the same TUNNEL_CLIENT_NAME - they "
+                    "will keep knocking each other off. Give each machine its own name.")
+            else:
+                log(f"client '{client.name}' reconnected, displacing its previous connection")
+            tracker.on_replace(client.key, client.name, previous.address, address)
             previous.fail_all("client replaced by a newer connection")
             try:
                 previous.ws.close()
             except Exception:
                 pass
 
-        return self.client
+        if not NAME_RE.match(client.name):
+            log(f"!! client name {client.name!r} cannot be used in a /@<name>/ URL - "
+                f"address it with the {ADDRESS_HEADER} header, or rename it "
+                "(letters, digits, '.', '_', '-')")
+        return client
 
     def unregister(self, client, reason):
         with self._lock:
-            if self.client is client:
-                self.client = None
+            current = self.clients.get(client.key) is client
+            if current:
+                del self.clients[client.key]
         client.fail_all(reason)
-        log(f"client '{client.name}' disconnected ({reason})")
-        tracker.on_disconnect(client.name, reason)
+        if current:
+            log(f"client '{client.name}' disconnected ({reason}) "
+                f"({len(self.clients)} attached)")
+            tracker.on_disconnect(client.key, client.name, reason)
+        else:
+            # Already replaced by a newer socket under the same name; the
+            # machine is still attached, so this is not a disconnect.
+            log(f"replaced connection of '{client.name}' closed ({reason})")
+
+    def connected(self):
+        """Live clients in display order: pool order first, then by name."""
+        live = [c for c in list(self.clients.values()) if not c.closed]
+        rank = {key: i for i, key in enumerate(POOL)}
+        return sorted(live, key=lambda c: (rank.get(c.key, len(rank)), c.key))
 
     def is_online(self):
-        return self.client is not None and not self.client.closed
+        return bool(self.connected())
 
     def stats(self):
-        if not self.is_online():
-            return {"online": False}
-        return dict(self.client.stats(), online=True)
+        return [c.stats() for c in self.connected()]
 
-    def dispatch(self, method, path, query, headers, body):
+    def candidates(self, names):
+        """Connected clients that may serve a request, in the order to try them.
+
+        `names` is None for unaddressed traffic (the pool), else the keys an
+        address or a TUNNEL_CLIENT_ROUTES entry allowed.
+        """
+        live = {c.key: c for c in self.connected()}
+        if names is None:
+            keys = [k for k in POOL if k in live] if POOL else sorted(live)
+            group = "pool"
+        else:
+            keys = [k for k in names if k in live]
+            group = "|".join(names)
+        ordered = [live[k] for k in keys]
+
+        if len(ordered) > 1:
+            if POOL_STRATEGY == "round_robin":
+                turn = self._turns[group]
+                self._turns[group] += 1
+                start = turn % len(ordered)
+                ordered = ordered[start:] + ordered[:start]
+            elif POOL_STRATEGY == "least_busy":
+                # Stable sort: equally busy machines keep their priority order.
+                ordered.sort(key=lambda c: c.load())
+        return ordered
+
+    def describe_offline(self, names):
+        online = ", ".join(c.name for c in self.connected()) or "none"
+        if names is None:
+            if not self.clients:
+                return "no tunnel client is connected"
+            return (f"no client from TUNNEL_POOL ({', '.join(POOL)}) is connected "
+                    f"(connected: {online})")
+        if len(names) == 1:
+            return f"client '{names[0]}' is not connected (connected: {online})"
+        return f"none of {', '.join(names)} is connected (connected: {online})"
+
+    def dispatch(self, method, path, query, headers, body, names=None):
         """Run one HTTP request through the tunnel.
+
+        Tries each eligible machine in turn, moving on only while nothing has
+        been sent to the caller. A machine whose socket cannot be written is
+        always skipped; one that errors or times out is skipped only when
+        TUNNEL_FALLBACK_ON_ERROR is on, the same rule the fallback follows.
+
+        Returns (client, status, headers, body_iterator).
+        """
+        candidates = self.candidates(names)
+        if not candidates:
+            raise TunnelOffline(self.describe_offline(names))
+
+        last = None
+        for i, client in enumerate(candidates):
+            try:
+                status, response_headers, stream = self._dispatch_one(
+                    client, method, path, query, headers, body)
+                return client, status, response_headers, stream
+            except TunnelOffline as exc:
+                last = exc
+            except (TunnelTimeout, TunnelError) as exc:
+                last = exc
+                if not FALLBACK_ON_ERROR:
+                    raise
+            if i + 1 < len(candidates):
+                tracker.count("requests_retried_on_another_client")
+                log(f"   '{client.name}' could not serve {method} {path} ({last}) - "
+                    f"trying '{candidates[i + 1].name}'")
+        raise last
+
+    def _dispatch_one(self, client, method, path, query, headers, body):
+        """Send one HTTP request to one client and wait for its response head.
 
         Returns (status, headers, body_iterator). The iterator is consumed
         after the Flask view returns, so everything it needs is captured here.
         """
-        client = self.client
-        if client is None or client.closed:
-            raise TunnelOffline("no tunnel client is connected")
+        if client.closed:
+            raise TunnelOffline(f"client '{client.name}' disconnected")
 
         forward_headers = {
             k: v for k, v in headers.items() if k.lower() not in HOP_BY_HOP
@@ -441,7 +771,7 @@ class Tunnel:
             client.close_request(req_id)
             raise TunnelOffline(f"failed to write to client socket: {exc}")
 
-        log(f"-> {method} {path} (id={req_id[:8]})")
+        log(f"-> [{client.name}] {method} {path} (id={req_id[:8]})")
 
         try:
             kind, *rest = queue.get(timeout=FIRST_BYTE_TIMEOUT)
@@ -458,6 +788,7 @@ class Tunnel:
 
         status, response_headers = rest[0], rest[1]
         client.served += 1
+        tracker.on_served(client.key)
 
         def stream():
             try:
@@ -471,7 +802,7 @@ class Tunnel:
                     if event == "chunk":
                         yield item[1]
                     elif event == "end":
-                        log(f"<- {status} {path} (id={req_id[:8]})")
+                        log(f"<- [{client.name}] {status} {path} (id={req_id[:8]})")
                         return
                     elif event == "err":
                         # Head is already on the wire; the status cannot change.
@@ -559,7 +890,13 @@ def tunnel_agent():
         ws.close()
         return ""
 
-    client = tunnel.register(ws, hello.get("name"))
+    # Diagnostic only (it tells two machines sharing a name apart), so taking
+    # X-Forwarded-For from a TLS proxy in front of this port is fine here.
+    address = (
+        (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+        or request.remote_addr
+    )
+    client = tunnel.register(ws, hello.get("name"), address)
     _safe_send(ws, {"t": "ready"})
 
     # Single reader; fans each frame out to the greenlet awaiting that id.
@@ -616,27 +953,59 @@ def tunnel_status():
     if _is_public_port():
         return {"error": "not found"}, 404
 
-    stats = tunnel.stats()
-    online = stats.get("online", False)
+    clients = tunnel.stats()
+    online = bool(clients)
     snap = tracker.snapshot()
     fallbacks = [{"prefix": prefix, "upstream": base} for prefix, base in FALLBACKS]
+    missing = _missing_clients()
 
     return {
         "service": "tunnel-head",
-        "client": stats,
+        "head": HEAD_NAME,
+        # "client" is the first attached machine, for anything that read the
+        # single-client shape; "clients" is every one of them.
+        "client": clients[0] if clients else {"online": False},
+        "clients": clients,
         "tunnel_online": online,
+        # Machines that TUNNEL_POOL or TUNNEL_CLIENT_ROUTES expect but that are
+        # not attached. Alert on this to hear about one box specifically.
+        "missing_clients": missing,
         # Serving via fallback still counts as healthy - the caller is being
-        # answered. Alert on tunnel_online if you want to know about the
-        # GPU box specifically.
+        # answered. Alert on tunnel_online / missing_clients if you want to
+        # know about the machines themselves.
         "healthy": online or bool(fallbacks),
-        "degraded": (not online) and bool(fallbacks),
+        "degraded": ((not online) and bool(fallbacks)) or (online and bool(missing)),
         "fallbacks": fallbacks,
         "fallback_on_error": FALLBACK_ON_ERROR,
+        "routing": _routing_summary(),
         "availability_percent": snap["availability_percent"],
         "connections": snap["connections"],
         "disconnects": snap["disconnects"],
         "last_disconnect_reason": snap["last_disconnect_reason"],
+        "last_disconnect_client": snap["last_disconnect_client"],
     }, (200 if (online or fallbacks) else 503)
+
+
+def _expected_clients():
+    """Every machine the configuration names, in first-mentioned order."""
+    names = list(POOL)
+    for _prefix, keys in CLIENT_ROUTES:
+        names.extend(keys)
+    return list(dict.fromkeys(names))
+
+
+def _missing_clients():
+    attached = {c.key for c in tunnel.connected()}
+    return [name for name in _expected_clients() if name not in attached]
+
+
+def _routing_summary():
+    return {
+        "strategy": POOL_STRATEGY,
+        "pool": POOL or "every connected client",
+        "client_routes": [{"prefix": p, "clients": keys} for p, keys in CLIENT_ROUTES],
+        "address_with": ["/@<name>/<path>", f"{ADDRESS_HEADER}: <name>"],
+    }
 
 
 @bp.route("/_tunnel/metrics")
@@ -645,7 +1014,10 @@ def tunnel_metrics():
     if _is_public_port():
         return {"error": "not found"}, 404
     snap = tracker.snapshot()
-    snap["client"] = tunnel.stats()
+    attached = tunnel.stats()
+    snap["head"] = HEAD_NAME
+    snap["attached"] = attached
+    snap["client"] = attached[0] if attached else {"online": False}
     return snap, 200
 
 
@@ -683,14 +1055,14 @@ def forward(path):
         # service behind the Kingdom to the internet, unauthenticated.
         return {"error": "not found"}, 404
 
-    target_path = "/" + path
+    names, target_path = _route_request("/" + path)
     body = request.get_data()          # must read inside the request context
-    headers = dict(request.headers)
+    headers = _without_address(request.headers)
     query = request.query_string.decode()
 
     try:
-        status, response_headers, stream = tunnel.dispatch(
-            request.method, target_path, query, headers, body)
+        client, status, response_headers, stream = tunnel.dispatch(
+            request.method, target_path, query, headers, body, names)
     except (TunnelOffline, TunnelTimeout, TunnelError) as exc:
         # All three are raised BEFORE any response head reaches the caller, so
         # failing over here is safe: nothing is committed to the wire yet.
@@ -728,12 +1100,43 @@ def forward(path):
 
     clean = [(k, v) for k, v in response_headers.items()
              if k.lower() not in STRIP_RESPONSE_HEADERS]
-    # Lets a caller tell which path served it without reading the head's logs.
+    # Lets a caller tell which path - and which machine - served it without
+    # reading the head's logs.
     clean.append(("X-Tunnel-Source", "tunnel"))
+    clean.append(("X-Tunnel-Client", client.name))
 
     # direct_passthrough stops Flask buffering the generator, without which SSE
     # arrives in one lump when generation finishes instead of token by token.
     return Response(stream, status=status, headers=clean, direct_passthrough=True)
+
+
+def _route_request(path):
+    """Which machines may serve `path`, and the path they should be sent.
+
+    Returns (names, path). `names` is None for the pool, else a list of client
+    keys. An explicit /@<name>/ address is removed from the path, since it
+    names a machine rather than a route; a TUNNEL_CLIENT_ROUTES prefix is kept,
+    because it is the Kingdom's own route.
+    """
+    if path.startswith("/@"):
+        name, _sep, rest = path[2:].partition("/")
+        if NAME_RE.match(name):
+            return [_key(name)], "/" + rest
+
+    addressed = request.headers.get(ADDRESS_HEADER, "").strip()
+    if addressed:
+        return [_key(addressed)], path
+
+    for prefix, keys in CLIENT_ROUTES:
+        if path == prefix or path.startswith(prefix + "/"):
+            return keys, path
+
+    return None, path
+
+
+def _without_address(headers):
+    """Request headers minus the addressing header, which is for this head only."""
+    return {k: v for k, v in headers.items() if k.lower() != ADDRESS_HEADER.lower()}
 
 
 def _fallback_for(path):
@@ -827,16 +1230,16 @@ def forward_websocket(path):
         _close_quietly(ws)
         return ""
 
-    client = tunnel.client
-    if client is None or client.closed:
-        log(f"!! ws {path} refused — no tunnel client connected")
+    names, target_path = _route_request("/" + path)
+    candidates = tunnel.candidates(names)
+    if not candidates:
+        log(f"!! ws /{path} refused — {tunnel.describe_offline(names)}")
         _close_quietly(ws)
         return ""
 
-    target_path = "/" + path
     query = request.query_string.decode()
     headers = {
-        k: v for k, v in request.headers.items()
+        k: v for k, v in _without_address(request.headers).items()
         if k.lower() not in WS_SKIP_HEADERS
     }
     protocols = [
@@ -845,41 +1248,23 @@ def forward_websocket(path):
         if p.strip()
     ]
 
-    sid, queue = client.open_ws_session()
-    try:
-        client.send_json({
-            "t": "ws_open",
-            "id": sid,
-            "path": target_path,
-            "query": query,
-            "headers": headers,
-            "protocols": protocols,
-        })
-    except Exception as exc:
-        log(f"!! ws {target_path} — failed to signal client: {exc}")
-        client.close_ws_session(sid)
+    # Same rule as HTTP: move to the next eligible machine only while nothing
+    # has reached the caller, and past a refusal only with FALLBACK_ON_ERROR.
+    opened = None
+    for client in candidates:
+        result = _open_ws_on(client, target_path, query, headers, protocols)
+        if result is not None:
+            opened = (client,) + result
+            break
+        if not FALLBACK_ON_ERROR and not client.closed:
+            break
+
+    if opened is None:
         _close_quietly(ws)
         return ""
 
-    # Wait for the far end to actually reach the backend before pumping, so a
-    # backend that is down surfaces as a refused socket rather than one that
-    # accepts and silently swallows everything.
-    try:
-        item = queue.get(timeout=WS_OPEN_TIMEOUT)
-    except Empty:
-        log(f"!! ws {target_path} — backend did not open within {WS_OPEN_TIMEOUT}s")
-        client.close_ws_session(sid)
-        _close_quietly(ws)
-        return ""
-
-    if item[0] != "opened":
-        log(f"!! ws {target_path} — backend refused: {item[1] if len(item) > 1 else item[0]}")
-        tracker.count("ws_refused")
-        client.close_ws_session(sid)
-        _close_quietly(ws)
-        return ""
-
-    log(f"ws open {target_path} (id={sid[:8]})")
+    client, sid, queue = opened
+    log(f"ws open [{client.name}] {target_path} (id={sid[:8]})")
     tracker.count("ws_opened")
 
     def pump_to_browser():
@@ -927,6 +1312,46 @@ def forward_websocket(path):
     return ""
 
 
+def _open_ws_on(client, target_path, query, headers, protocols):
+    """Ask one client to open the backend socket. Returns (sid, queue) or None.
+
+    Waits for the far end to actually reach the backend before pumping, so a
+    backend that is down surfaces as a refused socket rather than one that
+    accepts and silently swallows everything.
+    """
+    sid, queue = client.open_ws_session()
+    try:
+        client.send_json({
+            "t": "ws_open",
+            "id": sid,
+            "path": target_path,
+            "query": query,
+            "headers": headers,
+            "protocols": protocols,
+        })
+    except Exception as exc:
+        log(f"!! ws [{client.name}] {target_path} — failed to signal client: {exc}")
+        client.close_ws_session(sid)
+        return None
+
+    try:
+        item = queue.get(timeout=WS_OPEN_TIMEOUT)
+    except Empty:
+        log(f"!! ws [{client.name}] {target_path} — backend did not open "
+            f"within {WS_OPEN_TIMEOUT}s")
+        client.close_ws_session(sid)
+        return None
+
+    if item[0] != "opened":
+        log(f"!! ws [{client.name}] {target_path} — backend refused: "
+            f"{item[1] if len(item) > 1 else item[0]}")
+        tracker.count("ws_refused")
+        client.close_ws_session(sid)
+        return None
+
+    return sid, queue
+
+
 def _close_quietly(ws):
     try:
         ws.close()
@@ -966,7 +1391,7 @@ def main():
     local = WSGIServer((LOCAL_BIND, LOCAL_PORT), application=app,
                        handler_class=WebSocketHandler)
 
-    log("tunnel head starting")
+    log(f"tunnel head '{HEAD_NAME}' starting")
     log(f"  public  {PUBLIC_BIND}:{PUBLIC_PORT}  -> /tunnel-agent (token-authenticated)")
     log(f"  local   {LOCAL_BIND}:{LOCAL_PORT}  -> forwarding surface (KEEP OFF THE INTERNET)")
     log(f"  status  http://127.0.0.1:{LOCAL_PORT}/_tunnel/status")
@@ -976,6 +1401,11 @@ def main():
         log(f"  fallback on error: {FALLBACK_ON_ERROR}, strip prefix: {STRIP_FALLBACK_PREFIX}")
     else:
         log("  fallback none - requests return 503 while the tunnel is down")
+    for prefix, keys in CLIENT_ROUTES:
+        log(f"  route   {prefix} -> {' | '.join(keys)}")
+    log(f"  pool    {', '.join(POOL) if POOL else 'every connected client'} "
+        f"({POOL_STRATEGY})")
+    log(f"  address one machine with /@<name>/<path> or {ADDRESS_HEADER}: <name>")
 
     # Binding is the first thing that can fail for an ordinary operational
     # reason — restarting without stopping the previous head, or another
